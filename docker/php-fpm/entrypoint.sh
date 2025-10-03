@@ -2,18 +2,22 @@
 set -e
 
 # Initialize storage directory if empty
-# -----------------------------------------------------------
-# If the storage directory is empty, copy the initial contents
-# and set the correct permissions.
-# -----------------------------------------------------------
 if [ ! "$(ls -A /var/www/storage)" ]; then
   echo "Initializing storage directory..."
   cp -R /var/www/storage-init/. /var/www/storage
-  chown -R www-data:www-data /var/www/storage
 fi
 
-# Remove storage-init directory
-rm -rf /var/www/storage-init
+# Initialize public build assets when using a fresh volume
+if [ -d /var/www/public-build-init ]; then
+  if [ ! -d /var/www/public/build ] || [ ! "$(ls -A /var/www/public/build)" ]; then
+    echo "Seeding public build assets..."
+    mkdir -p /var/www/public/build
+    cp -R /var/www/public-build-init/. /var/www/public/build
+  fi
+fi
+
+# Remove initialization directories
+rm -rf /var/www/storage-init /var/www/public-build-init
 
 # Run Laravel migrations
 # -----------------------------------------------------------
@@ -40,6 +44,12 @@ done
 # -----------------------------------------------------------
 php artisan config:cache
 php artisan route:cache
+
+# Ensure runtime directories are owned by www-data
+chown -R www-data:www-data /var/www/storage /var/www/bootstrap/cache
+
+# Start PHP-FPM in the background
+php-fpm --daemonize
 
 # Run the default command
 exec "$@"

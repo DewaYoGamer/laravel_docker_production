@@ -1,9 +1,6 @@
-# Stage 1: Build environment and Composer dependencies
+# Stage 1: Build PHP extensions, Composer dependencies, and frontend assets
 FROM php:8.4-fpm AS builder
 
-# Install system dependencies and PHP extensions for Laravel with MySQL/PostgreSQL support.
-# Dependencies in this stage are only required for building the final image.
-# Node.js and asset building are handled in the Nginx stage, not here.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     unzip \
@@ -14,6 +11,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libcurl4-openssl-dev \
     libicu-dev \
     libzip-dev \
+    nodejs \
+    npm \
     && docker-php-ext-install -j$(nproc) \
     pdo_mysql \
     pdo_pgsql \
@@ -27,41 +26,30 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && docker-php-ext-enable redis \
     && apt-get autoremove -y && apt-get clean && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
-# Set the working directory inside the container
 WORKDIR /var/www
 
-# Copy the entire Laravel application code into the container
-# -----------------------------------------------------------
-# In Laravel, `composer install` may trigger scripts
-# needing access to application code.
-# For example, the `post-autoload-dump` event might execute
-# Artisan commands like `php artisan package:discover`. If the
-# application code (including the `artisan` file) is not
-# present, these commands will fail, leading to build errors.
-#
-# By copying the entire application code before running
-# `composer install`, we ensure that all necessary files are
-# available, allowing these scripts to run successfully.
-# In other cases, it would be possible to copy composer files
-# first, to leverage Docker's layer caching mechanism.
-# -----------------------------------------------------------
+# Copy the entire Laravel application to allow Composer scripts to run correctly
 COPY . /var/www
 
-# Install Composer and dependencies
-RUN curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer \
-    && composer install --no-dev --optimize-autoloader --no-interaction --no-progress --prefer-dist
+# Use the official Composer binary to avoid network variability when installing
+COPY --from=composer:2.7 /usr/bin/composer /usr/local/bin/composer
 
-# Stage 2: Production environment
+# Install Composer and PHP dependencies
+RUN composer install --no-dev --optimize-autoloader --no-interaction --no-progress --prefer-dist
+
+# Build frontend assets
+RUN npm install && npm run build
+
+# Stage 2: Production environment with Nginx and PHP-FPM
 FROM php:8.4-fpm AS production
 
-# Install only runtime libraries needed in production
-# libfcgi-bin and procps are required for the php-fpm-healthcheck script
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libpq-dev \
     libicu-dev \
     libzip-dev \
     libfcgi-bin \
     procps \
+    nginx \
     && apt-get autoremove -y && apt-get clean && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
 # Download and install php-fpm health check script
@@ -76,40 +64,31 @@ RUN chmod +x /usr/local/bin/entrypoint.sh
 # Copy the initial storage structure
 COPY ./storage /var/www/storage-init
 
-# Copy PHP extensions and libraries from the builder stage
+# Copy PHP extensions, configuration, and helper scripts from the builder stage
 COPY --from=builder /usr/local/lib/php/extensions/ /usr/local/lib/php/extensions/
 COPY --from=builder /usr/local/etc/php/conf.d/ /usr/local/etc/php/conf.d/
 COPY --from=builder /usr/local/bin/docker-php-ext-* /usr/local/bin/
+COPY --from=builder /usr/local/bin/composer /usr/local/bin/composer
 
-# Use the recommended production PHP configuration
-# -----------------------------------------------------------
-# PHP provides development and production configurations.
-# Here, we replace the default php.ini with the production
-# version to apply settings optimized for performance and
-# security in a live environment.
-# -----------------------------------------------------------
+# Use the recommended production PHP configuration and expose the status page
 RUN mv "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini"
-
-# Enable PHP-FPM status page by modifying zz-docker.conf with sed
 RUN sed -i '/\[www\]/a pm.status_path = /status' /usr/local/etc/php-fpm.d/zz-docker.conf
-# Update the variables_order to include E (for ENV)
-#RUN sed -i 's/variables_order = "GPCS"/variables_order = "EGPCS"/' "$PHP_INI_DIR/php.ini"
 
-# Copy the application code and dependencies from the build stage
+# Copy application code, vendor dependencies, and built assets from the builder stage
 COPY --from=builder /var/www /var/www
 
-# Set working directory
+# Provide a copy of built assets for initializing bind-mounted volumes
+RUN cp -R /var/www/public/build /var/www/public-build-init
+
+# Replace Nginx configuration with the application config
+COPY ./docker/nginx/nginx.conf /etc/nginx/nginx.conf
+
 WORKDIR /var/www
 
-# Ensure correct permissions
+# Ensure correct permissions for runtime directories
 RUN chown -R www-data:www-data /var/www
 
-# Switch to the non-privileged user to run the application
-USER www-data
+EXPOSE 80
 
-# Change the default command to run the entrypoint script
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
-
-# Expose port 9000 and start php-fpm server
-EXPOSE 9000
-CMD ["php-fpm"]
+CMD ["nginx", "-g", "daemon off;"]
